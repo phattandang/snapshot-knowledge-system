@@ -34,6 +34,34 @@ The harness self-test site matters because it is *not* the credit union's site: 
 text lines, not tables, and drops a page between snapshots. An audit run against it scored 0.20, which led to
 the text-based fallbacks below; it now scores 1.0.
 
+## Console (optional local UI)
+
+`app/` is a local web console for trying the system by hand. It is **not** part of the graded submission:
+the scorer only imports `solution/`, and the console only calls the same `build()` / `answer()` /
+`conflicts()` the scorer does.
+
+```bash
+python app/server.py          # then open http://127.0.0.1:8765
+```
+
+It loads the snapshots in the background (same loader as the scorer), then offers a **Workbench** (ask a
+question, pick an "as of" snapshot, see the answer, its sources and the raw `Answer` JSON), a
+**Contradictions** page, a **Snapshots** page and a summary of the rules. Light and dark themes follow the
+system setting, with a toggle. `?q=...&as_of=YYYY-MM-DD` pre-fills and runs a question, so a question can
+be shared as a link. Standard library only; the page uses no frameworks and loads nothing from other sites.
+
+Security model (a single-user tool for your own machine):
+- binds to 127.0.0.1 and answers only requests whose `Host` names it, which defeats DNS-rebinding pages
+  (`--allow-host` adds a name explicitly if you choose to expose it);
+- `POST` must be same-origin JSON: a foreign `Origin` or `Sec-Fetch-Site`, or a non-JSON content type, is
+  refused, so another website cannot submit to it;
+- bodies are capped at 16 KiB, sockets time out, errors never return tracebacks, and a request refused before
+  its body is read closes the connection, so a second request hidden in that body is never parsed;
+- only a fixed list of in-memory assets is served (no path can reach the file system);
+- every response carries a strict Content-Security-Policy (no inline script, nothing third-party), `nosniff`,
+  `no-referrer`, frame denial and cross-origin isolation headers; the page builds all content as text nodes,
+  never as HTML, and only `http(s)` URLs become links.
+
 ## Why no LLM
 
 Two of the four pillars reward determinism and speed, and the accuracy pillar zeroes any answer that repeats a
@@ -156,6 +184,9 @@ solution/snapshot_kb/facts.py     routing number, contact facts, link index, fee
 solution/snapshot_kb/conflicts.py contradiction detection and resolution
 tests/smoke_test.py               contract / edge-case checks
 tests/robustness_test.py          hostile input: malformed pages, huge questions, odd types
+tests/app_test.py                 console server: API, security headers and every defence listed above
+app/server.py                     local console server (optional; not used by the scorer)
+app/static/                       console page: index.html, app.css, app.js
 tests/reworded_eval*.jsonl        my own rewordings of the practice questions, same format as eval/
 ```
 
@@ -166,10 +197,15 @@ The supplied snapshots are not in this repository (they must not be redistribute
 python harness/run_eval.py --submission solution --eval eval/public_eval.jsonl
 python harness/run_eval.py --submission solution --snapshots harness/selftest/snapshots \
     --eval harness/selftest/eval.jsonl --conflicts-gold harness/selftest/conflicts_gold.json
-python tests/smoke_test.py && python tests/robustness_test.py
+python tests/smoke_test.py && python tests/robustness_test.py && python tests/app_test.py
 ```
 
 Security: the solution reads only the snapshot objects it is given. It makes no network calls, runs no
 `eval`/`exec`/`pickle`/subprocess, writes no files, and needs no secrets. Every `answer()` and `conflicts()`
 call is guarded so a bad input yields an honest "I don't know" rather than an exception, and questions are
-capped at 2,000 characters to bound regular-expression work.
+capped at 2,000 characters to bound regular-expression work. The engine guards its answer cache and ingest
+with a lock, because the scorer abandons a timed-out answer and starts the next one, so two threads can reach
+it at once.
+
+The code is checked with `ruff` (bug, security and correctness rules) and `bandit` (security). Both report
+no findings; neither is needed to run anything.

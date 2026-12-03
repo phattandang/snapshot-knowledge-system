@@ -6,13 +6,12 @@ read as a contradiction, and lets us tell a stale copy of a table from the autho
 """
 from __future__ import annotations
 
-import math
 import re
 from dataclasses import dataclass, field
 from typing import Optional
 
 from .pages import RATE_RANK, PageDoc, Table
-from .textutil import fix_unicode, money_values
+from .textutil import fix_unicode
 
 INF = float("inf")
 
@@ -284,7 +283,7 @@ def rows_from_table(tb: Table) -> list[RateRow]:
     for i, cells in enumerate(tb.rows):
         cells = cells + [""] * (len(roles) - len(cells))
         vals, labels = {}, []
-        for role, cell, hdr in zip(roles, cells, tb.headers):
+        for role, cell in zip(roles, cells):
             c = cell.strip()
             if role in ("label", "tier", "term"):
                 if c and c not in ("—", "-", "N/A"):

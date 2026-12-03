@@ -129,8 +129,15 @@ def _rate_conflicts(engine) -> list[tuple]:
                     why.append(f"{', '.join(pages[:4])} still show{'s' if len(pages) == 1 else ''} an older copy of the table"
                                + (f" (effective {', '.join(effs)})" if effs else ""))
                 if history:
-                    steps = uniq(f"{_fmt(o)} as of {kb.date}" for kb, o in history)
-                    why.append("the rate changed between snapshots (" + "; ".join(steps[-4:]) + ")")
+                    runs: list = []          # consecutive snapshots with the same value -> one date range
+                    for kb, o in history:
+                        v = _fmt(o)
+                        if runs and runs[-1][0] == v:
+                            runs[-1][2] = kb.date
+                        else:
+                            runs.append([v, kb.date, kb.date])
+                    steps = [f"{v} as of {a}" if a == b else f"{v} from {a} to {b}" for v, a, b in runs]
+                    why.append("earlier snapshots published a different rate (" + "; ".join(steps[-4:]) + ")")
                 eff = f", effective {cur.table.eff_date}" if cur.table.eff_date else ""
                 reason = (f"{cur.page.path} is the authoritative, most recently updated rate table{eff} in the newest "
                           f"snapshot ({latest.date}); " + "; ".join(why) + ".")
@@ -290,7 +297,7 @@ def _inline_conflicts(engine) -> list[dict]:
                 history.setdefault((base, key), []).append((kb, pg, label, value, amounts))
     out = []
     current: dict = {}                  # key -> [(pg, label, value, amounts)] in the latest snapshot
-    for (base, key), seen in sorted(history.items()):
+    for (_base, key), seen in sorted(history.items()):
         now = [x for x in seen if x[0] is latest]
         if not now:
             continue
@@ -308,7 +315,7 @@ def _inline_conflicts(engine) -> list[dict]:
             "reason": (f"The same page changed this value between snapshots; the newest snapshot ({latest.date}) "
                        f"shows {value}."),
         })
-    for key, stated in sorted(current.items()):
+    for _key, stated in sorted(current.items()):
         if len({x[3] for x in stated}) < 2 or not re.search(r"\b(?:apy|apr|rate|fee|dividend|yield|cost)\b", stated[0][1], re.I):
             continue
 
@@ -333,10 +340,21 @@ _AUTH_ORDER = {"rates": 0, "product": 1, "file": 2, "legal": 3, "promo": 4, "cal
                "resource": 6, "listing": 9}
 
 
+def _safely(fn, engine) -> list:
+    """One family of contradictions failing must not hide the others."""
+    try:
+        return fn(engine)
+    except Exception as e:
+        import sys
+        print(f"snapshot_kb: {fn.__name__} failed ({type(e).__name__}: {e}); skipped", file=sys.stderr)
+        return []
+
+
 def find_conflicts(engine) -> list[dict]:
     if not engine.kbs:
         return []
-    rates = _rate_conflicts(engine)
+    rates = _safely(_rate_conflicts, engine)
     head = [e for prio, e in rates if prio[0] == 0]
     tail = [e for prio, e in rates if prio[0] != 0]
-    return head + _org_conflicts(engine) + _series_conflicts(engine) + _inline_conflicts(engine) + tail
+    return (head + _safely(_org_conflicts, engine) + _safely(_series_conflicts, engine)
+            + _safely(_inline_conflicts, engine) + tail)

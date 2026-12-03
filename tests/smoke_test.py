@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "harness"))
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
-from contract import Answer, Conflict, KnowledgeSystem, Page, Snapshot, Source  # noqa: E402
+from contract import Answer, Conflict, KnowledgeSystem, Page, Snapshot, Source
 
 
 def load_solution():
@@ -88,7 +88,8 @@ def main() -> None:
     ks2 = mod.build()
     for s in snaps:
         ks2.ingest(s)
-    items = [json.loads(l) for l in (ROOT / "eval" / "public_eval.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    items = [json.loads(line) for line in (ROOT / "eval" / "public_eval.jsonl").read_text(encoding="utf-8").splitlines()
+             if line.strip()]
     diff = [it["id"] for it in items
             if ks.answer(it["question"], it.get("as_of")).text != ks2.answer(it["question"], it.get("as_of")).text]
     assert not diff, f"non-deterministic answers: {diff}"

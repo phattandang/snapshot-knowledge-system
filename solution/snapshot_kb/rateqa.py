@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from .rates import (DEPOSIT, INF, PRODUCT_NAMES, RateBook, RateRow, describe_min, describe_values, digits_for_words,
-                    money_short, source_rank)
+                    money_short)
 from .textutil import MONTHS, fix_unicode
 
 RATE_WORDS = re.compile(r"\b(rates?|apr|aprs|apy|apys|interest|dividends?|yield|percent(?:age)?|earn(?:ing|s)?)\b|%", re.I)
@@ -145,7 +145,7 @@ _DATE_YEAR = re.compile(rf"\b(?:{_MONTH_ALT})\.?,?\s+(?:\d{{1,2}},?\s+)?((?:19|2
 _YEAR = re.compile(r"\b((?:19|20)\d{2})\b")
 
 
-def parse_rate_query(question: str, known_products: set) -> RateQuery:
+def parse_rate_query(question: str) -> RateQuery:
     low = digits_for_words(fix_unicode(question).lower())
     rq = RateQuery()
     rq.products = _find_products(low)
@@ -352,7 +352,7 @@ def _answer_product(book: RateBook, rq: RateQuery, prod: str, low: str) -> Optio
         return _refuse(PRODUCT_NAMES.get(prod, prod), reason="no_rows") if prod not in ("checking",) else None
 
     if rq.wants_min:
-        return _answer_minimum(rows, prod)
+        return _answer_minimum(rows)
 
     # ---------------- qualifier filtering (a hard qualifier that matches nothing => not published)
     if prod == "mortgage":
@@ -402,7 +402,7 @@ def _answer_product(book: RateBook, rq: RateQuery, prod: str, low: str) -> Optio
     if rq.term is not None and any(r.term_months for r in rows):
         sel = _select(rows, lambda r: r.term_months == rq.term)
         if sel is None:
-            return _refuse(f"that term")
+            return _refuse("that term")
         rows = sel
     elif rq.term is not None and prod in ("certificate", "ira", "auto", "mortgage", "personal_loan", "boat_rv", "atv",
                                           "home_equity_loan", "home_improvement"):
@@ -452,7 +452,7 @@ def _answer_product(book: RateBook, rq: RateQuery, prod: str, low: str) -> Optio
         return _render_superlative(rows, rq, prod)
     if prod == "credit_card":
         return _render_cards(rows, rq)
-    return _render_rows(rows, rq, prod, want)
+    return _render_rows(rows, rq, want)
 
 
 def _num_of(val: str) -> Optional[float]:
@@ -564,12 +564,12 @@ def _render_cards(rows, rq) -> RateAnswer:
     return RateAnswer(text=lead + "; ".join(parts) + "." + _eff_text(used), rows=used)
 
 
-def _render_rows(rows, rq, prod, want) -> RateAnswer:
+def _render_rows(rows, rq, want) -> RateAnswer:
     by_prod: dict = {}
     for r in rows:
         by_prod.setdefault((r.product, r.business), []).append(r)
     segs = []
-    for (p, biz), rs in by_prod.items():
+    for (p, _business), rs in by_prod.items():
         name = _name(rs[0])
         if p in ("certificate", "ira"):
             body = "; ".join(_row_phrase(r, want) for r in rs)
@@ -612,7 +612,7 @@ def _tiers_in_table(r: RateRow) -> int:
     return sum(1 for cells in r.table.rows if cells)
 
 
-def _answer_minimum(rows, prod) -> Optional[RateAnswer]:
+def _answer_minimum(rows) -> Optional[RateAnswer]:
     segs, used = [], []
     seen = set()
     for r in rows:

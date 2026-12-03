@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 from urllib.parse import urlparse
 
-from .textutil import (LINK_RE, clean_block, clean_inline, extract_links, fix_unicode, parse_long_date,
+from .textutil import (clean_block, clean_inline, extract_links, fix_unicode, parse_long_date,
                        parse_num_date, split_sentences, strip_images)
 
 # --------------------------------------------------------------------------- page kinds
@@ -359,7 +359,7 @@ def parse_page(url: str, title: str, markdown: str, fetched_at: str, snapshot_id
     sections: list[list] = []
     cur_sec: list = [page.title, []]
     first_h = True
-    for btype, bhead, btext in blocks:
+    for btype, _bhead, btext in blocks:
         if btype == "table":
             continue                       # tables are answered from structure, not as prose
         if btype == "h":

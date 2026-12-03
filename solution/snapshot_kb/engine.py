@@ -2,18 +2,18 @@
 from __future__ import annotations
 
 import re
+import threading
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Optional
 
-from .branches import Branch, extract_branches
+from .branches import extract_branches
 from .facts import FeeBook, LinkIndex, OrgFacts, href_base
-from .pages import PageDoc, Passage, parse_page, url_key
-from .rateqa import MIN_WORDS, RateAnswer, answer_rate, parse_rate_query
-from .rates import DEPOSIT, PRODUCT_NAMES, RateBook, RateRow, digits_for_words, source_rank
+from .pages import PageDoc, Passage, parse_page
+from .rateqa import MIN_WORDS, answer_rate, parse_rate_query
+from .rates import DEPOSIT, PRODUCT_NAMES, RateBook, digits_for_words
 from .retrieval import Hit, PassageIndex, is_expired_offer, qtokens
-from .textutil import (MONTHS, STOP, first_sentences, fix_unicode, month_end, pretty_date, split_sentences, stem,
-                       tokens, uniq, words)
+from .textutil import (MONTHS, first_sentences, fix_unicode, month_end, pretty_date, split_sentences, tokens, uniq, words)
 
 REFUSAL = ("I don't know. That isn't listed on Dupaco's website, so I can't confirm it. "
            "Please contact Dupaco directly for help.")
@@ -83,12 +83,20 @@ class Engine:
 
     def __init__(self):
         self.kbs: list[SnapshotKB] = []
-        self._cache: "OrderedDict" = OrderedDict()
+        self._cache: OrderedDict = OrderedDict()
+        # The scorer abandons an answer that times out and moves on, and the console serves several requests:
+        # either way two threads can reach the engine at once, so the cache and ingest are guarded.
+        self._lock = threading.RLock()
+        self.skipped_pages = 0               # malformed pages left out at ingest (reported, never fatal)
 
     # ----------------------------------------------------------------- ingest
     _ENDED = re.compile(r"this offer has ended|this offer has expired|offer is no longer available", re.I)
 
     def ingest(self, snapshot) -> None:
+        with self._lock:
+            self._ingest(snapshot)
+
+    def _ingest(self, snapshot) -> None:
         sid = str(getattr(snapshot, "snapshot_id", "") or "")
         taken_on = str(getattr(snapshot, "taken_on", "") or "")[:10]
         docs = []
@@ -100,8 +108,9 @@ class Engine:
                 md = getattr(p, "markdown", "") or ""
                 docs.append(parse_page(url, str(getattr(p, "title", "") or ""), md if isinstance(md, str) else str(md),
                                        str(getattr(p, "fetched_at", "") or taken_on), sid, taken_on))
-            except Exception:
-                continue                       # one malformed page must not abort the whole snapshot
+            except Exception:                  # one malformed page must not abort the whole snapshot
+                self.skipped_pages += 1
+                continue
         earlier = [k for k in self.kbs if k.date < taken_on and k.id != sid]
         # the newest earlier version of every page, current or itself carried
         prev: dict = {}
@@ -221,14 +230,15 @@ class Engine:
     # ----------------------------------------------------------------- public
     def answer(self, question: str, as_of: Optional[str] = None) -> Draft:
         key = (question, None if as_of is None else str(as_of))
-        if key in self._cache:
-            self._cache.move_to_end(key)
-            return self._cache[key]
-        d = self._answer(question, as_of)
-        self._cache[key] = d
-        if len(self._cache) > self.CACHE_SIZE:
-            self._cache.popitem(last=False)
-        return d
+        with self._lock:
+            if key in self._cache:
+                self._cache.move_to_end(key)
+                return self._cache[key]
+            d = self._answer(question, as_of)
+            self._cache[key] = d
+            if len(self._cache) > self.CACHE_SIZE:
+                self._cache.popitem(last=False)
+            return d
 
     def _answer(self, question: str, as_of: Optional[str]) -> Draft:
         if not self.kbs:
@@ -270,10 +280,10 @@ class Engine:
         return Draft(f"Dupaco's routing number is {num}.", srcs, True, note)
 
     # ----------------------------------------------------------------- handlers: organisation statistics
-    _STAT_FILLER = {"branch", "location", "office", "member", "employee", "staff", "number", "total", "work", "operate",
+    _STAT_FILLER = frozenset({"branch", "location", "office", "member", "employee", "staff", "number", "total", "work", "operate",
                     "serve", "count", "asset", "big", "large", "size", "people", "person", "owner", "currently",
                     "altogether", "overall", "employ", "physical", "full", "service", "exist", "run", "own", "worth",
-                    "hold", "manage", "size", "member-owner"}
+                    "hold", "manage", "member-owner"})
 
     def h_org_stats(self, kb: SnapshotKB, q: Query) -> Optional[Draft]:
         low = q.low
@@ -304,10 +314,11 @@ class Engine:
         else:
             text = f"Dupaco's assets exceed {st.assets}."
         text += f" (Per Dupaco's most recent press release, {when}.)"
-        vals = uniq(getattr(s, kind) for s in kb.facts.stats)
+        current = getattr(st, kind)
+        others = [v for v in uniq(getattr(s, kind) for s in kb.facts.stats) if v != current]
         note = None
-        if len(vals) > 1:
-            note = (f"Older press releases and blog posts give other figures ({', '.join(vals[:-1][-6:])}); "
+        if others:
+            note = (f"Older press releases and blog posts give other figures ({', '.join(others[-6:])}); "
                     f"the newest dated release ({when}) is treated as current.")
         return Draft(text, [(st.page.url, st.sentence)], True, note)
 
@@ -363,7 +374,7 @@ class Engine:
         for it in picks:
             by_label.setdefault(re.sub(r"[^a-z0-9]", "", it.label.lower()), []).append(it)
         parts, srcs, notes = [], [], []
-        for lab, its in by_label.items():
+        for its in by_label.values():
             its.sort(key=lambda it: (it.page.stale_days, it.page.url))
             it = its[0]
             parts.append(f"{it.label}: {it.value}")
@@ -396,7 +407,7 @@ class Engine:
             return None
         want_drive = bool(re.search(r"drive[- ]?(?:up|thru|through|in)", low))
         want_lobby = "lobby" in low or not want_drive
-        named, candidate = self._named_branches(kb, q, recs)
+        named, candidate = self._named_branches(q, recs)
         if candidate and not named:
             # a specific branch was asked for and we hold no hours for it -> do not invent any
             return Draft("I don't know the hours for that branch: they aren't listed on Dupaco's website, and I don't "
@@ -447,10 +458,10 @@ class Engine:
 
     _BRANCH_NAME = re.compile(r"\b(?:the|at|for|in|of|near|your|dupaco's|dupaco)\s+((?:[A-Z0-9][\w'.&-]*\s+){1,4})(?:[Bb]ranch|[Ll]ocation|[Oo]ffice|[Ll]earning [Ll]ab)\b")
     _BRANCH_IN = re.compile(r"\b(?:branch|location|office|learning lab|lobby|hours)\s+(?:in|at|on|for|near)\s+(?:the\s+)?((?:[A-Z][\w'.&-]*\s*){1,3})")
-    _GENERIC_NAMES = {"dupaco", "your", "the", "a", "any", "each", "every", "all", "nearest", "closest", "local", "main",
-                      "which", "what", "lobby", "drive", "branch", "credit", "union", "community", "new", "newest", "my"}
+    _GENERIC_NAMES = frozenset({"dupaco", "your", "the", "a", "any", "each", "every", "all", "nearest", "closest", "local", "main",
+                      "which", "what", "lobby", "drive", "branch", "credit", "union", "community", "new", "newest", "my"})
 
-    def _named_branches(self, kb: SnapshotKB, q: Query, recs: list) -> tuple[list, Optional[str]]:
+    def _named_branches(self, q: Query, recs: list) -> tuple[list, Optional[str]]:
         """(matching branch records, the specific branch name the question used or None)."""
         cand = None
         for rx in (self._BRANCH_NAME, self._BRANCH_IN):
@@ -490,7 +501,7 @@ class Engine:
         want_phone = bool(re.search(r"phone|telephone|\bcall\b", low)) and bool(re.search(r"branch|learning lab|office", low))
         if not (want_addr or want_phone):
             return None
-        named, cand = self._named_branches(kb, q, kb.branches)
+        named, cand = self._named_branches(q, kb.branches)
         if not named:
             if not cand:
                 return None                           # not about one specific branch -> retrieval
@@ -527,8 +538,8 @@ class Engine:
     _LINK_SOFT = re.compile(r"\bwhere (?:can|do|could|would|should) (?:i|we|you|a member) (?:find|go|apply|sign up|enroll|"
                             r"register|log ?in|access|download|see|view|get)\b|\b(?:apply|sign up|enroll|register) online\b|"
                             r"\blocator\b", re.I)
-    _LINK_WORDS = {"link", "url", "website", "web", "site", "page", "webpage", "address", "use", "see", "find", "go",
-                   "visit", "online", "send", "share", "provide", "direct", "point", "click", "access", "view", "check"}
+    _LINK_WORDS = frozenset({"link", "url", "website", "web", "site", "page", "webpage", "address", "use", "see", "find", "go",
+                   "visit", "online", "send", "share", "provide", "direct", "point", "click", "access", "view", "check"})
 
     def h_link(self, kb: SnapshotKB, q: Query) -> Optional[Draft]:
         hard = bool(self._LINK_Q.search(q.low))
@@ -537,7 +548,7 @@ class Engine:
         rate_urls = kb.links.rate_anchor_urls()
         # 1) "link to the X rates" -> the page that publishes that rate table
         if RATE_INTENT.search(q.low):
-            rq = parse_rate_query(q.text, kb.book.products())
+            rq = parse_rate_query(q.text)
             for prod in rq.products:
                 lookup = ["free_checking", "first_rate_checking"] if prod == "checking" else [prod]
                 rows = []
@@ -595,7 +606,7 @@ class Engine:
                             r"\bmake a payment\b|\bpayment (?:due|options?|methods?)\b", re.I)
 
     def h_rates(self, kb: SnapshotKB, q: Query) -> Optional[Draft]:
-        rq = parse_rate_query(q.text, kb.book.products())
+        rq = parse_rate_query(q.text)
         intent = bool(RATE_INTENT.search(q.low) or MIN_WORDS.search(q.low))
         if not intent and rq.products and all(p in DEPOSIT or p == "checking" for p in rq.products):
             # "what does the 17-month jumbo certificate pay?" asks for a rate without saying "rate"
@@ -652,7 +663,7 @@ class Engine:
         for k in sorted((k for k in self.kbs if k.date < kb.date), key=lambda k: k.date, reverse=True):
             try:
                 old = answer_rate(k.book, rq, q.text)
-            except Exception:
+            except Exception:  # noqa: S112 - an older snapshot that cannot answer is simply not evidence
                 continue
             if old is not None and not old.refused and old.rows:
                 page = old.rows[0].page
@@ -753,10 +764,12 @@ class Engine:
         prior = None
         if self._HOWTO.search(q.text):
             # "how do I ..." is answered by the site's own product / service pages before news coverage
-            prior = lambda p: 1.12 if p.kind in ("product", "promo") else (0.9 if p.kind == "news" else 1.0)  # noqa: E731
+            def prior(p):
+                return 1.12 if p.kind in ("product", "promo") else (0.9 if p.kind == "news" else 1.0)
         elif self._STILL_Q.search(q.low):
             # "is the X offer still available?" -> a page that now says "this offer has ended" is the answer
-            prior = lambda p: 1.8 if self._ENDED.search(p.passages[0].text[:200] if p.passages else "") else 1.0  # noqa: E731
+            def prior(p):
+                return 1.8 if self._ENDED.search(p.passages[0].text[:200] if p.passages else "") else 1.0
         expired_factor = 1.0 if self._STILL_Q.search(q.low) else None
         hits = kb.index.search(q.text, k=10, prior=prior, expired_factor=expired_factor)
         if not hits:

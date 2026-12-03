@@ -24,7 +24,7 @@ try:  # use the harness's own dataclasses when it is on the path (it always is u
     _harness = next((d / "harness" for d in _HERE.parents if (d / "harness" / "contract.py").exists()), None)
     if _harness is not None and str(_harness) not in sys.path:
         sys.path.insert(0, str(_harness))
-    from contract import Answer, Conflict, Snapshot, Source  # type: ignore  # noqa: E402
+    from contract import Answer, Conflict, Snapshot, Source  # type: ignore
 except Exception:  # pragma: no cover - standalone fallback with identical field names
     @dataclass
     class Source:  # type: ignore[no-redef]
@@ -49,8 +49,8 @@ except Exception:  # pragma: no cover - standalone fallback with identical field
 
     Snapshot = object  # type: ignore[assignment,misc]
 
-from snapshot_kb.conflicts import find_conflicts  # noqa: E402
-from snapshot_kb.engine import REFUSAL, Engine  # noqa: E402
+from snapshot_kb.conflicts import find_conflicts
+from snapshot_kb.engine import REFUSAL, Engine
 
 
 MAX_QUESTION_CHARS = 2000     # longer inputs are cut: no real question needs more, and it bounds regex work
@@ -82,7 +82,8 @@ class SnapshotKnowledge:
             d = self.engine.answer(_as_text(question), as_of)
             sources = [Source(url=u, snapshot_id=d.snapshot_id, quote=(qt or None)) for u, qt in d.sources if u]
             return Answer(text=d.text, sources=sources, confident=d.confident, conflict_note=d.note)
-        except Exception:  # never let one odd question take the run down; an honest "don't know" beats a crash
+        except Exception as e:  # never let one odd question take the run down; an honest "don't know" beats a crash
+            print(f"snapshot_kb: answer failed ({type(e).__name__}: {e}); returned a refusal", file=sys.stderr)
             return Answer(text=REFUSAL, sources=[], confident=False)
 
     def conflicts(self) -> list:
@@ -93,8 +94,8 @@ class SnapshotKnowledge:
                     out.append(Conflict(topic=c["topic"], values=c["values"],
                                         sources=[Source(url=u, snapshot_id=s, quote=qt) for u, s, qt in c["sources"]],
                                         resolution=c.get("resolution"), reason=c.get("reason")))
-            except Exception:  # a partial list is better than none
-                pass
+            except Exception as e:  # a partial list is better than none
+                print(f"snapshot_kb: conflicts() stopped early ({type(e).__name__}: {e})", file=sys.stderr)
             self._conflicts = out
         return self._conflicts
 

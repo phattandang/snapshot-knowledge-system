@@ -8,7 +8,7 @@ from typing import Callable, Optional
 
 from .pages import AUTHORITY, PageDoc, Passage
 from .rates import digits_for_words
-from .textutil import STOP, parse_num_date, stem, tokens, words
+from .textutil import parse_num_date, stem, tokens
 
 # query-side synonyms (stemmed form -> extra stemmed terms, weighted lower than the original)
 SYN = {
@@ -36,7 +36,7 @@ SYN = {
     "honor": ["award", "recognize"], "rank": ["recognize", "name"],
     "close": ["closure"], "open": ["opening"], "location": ["branch"], "office": ["branch"],
     "shut": ["close"], "end": ["close", "expire"], "expire": ["end"], "locator": ["location", "find"],
-    "staff": ["employee"], "info": ["information"], "detail": ["information"],
+    "info": ["information"], "detail": ["information"],
     "amount": ["much"], "apply": ["application"], "skip": ["defer"], "overdraft": ["courtesy", "nsf"],
     "budget": ["money", "spend"], "save": ["saving"], "bonus": ["reward", "giveback"], "reward": ["point"],
 }

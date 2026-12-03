@@ -86,7 +86,7 @@ _IRREG = {
     "deposits": "deposit", "transfers": "transfer", "wires": "wire", "offered": "offer", "offers": "offer",
     "offering": "offer", "used": "use", "using": "use", "uses": "use", "dividends": "dividend",
     "flexibility": "flexible", "going": "go", "goes": "go", "received": "receive", "receiving": "receive",
-    "receives": "receive", "eligibility": "eligible", "located": "locate", "location": "location",
+    "receives": "receive", "located": "locate", "location": "location",
     "universities": "university", "colleges": "college", "scholarships": "scholarship", "grants": "grant",
     "donations": "donation", "applying": "apply", "applied": "apply", "applies": "apply",
     "applications": "application", "qualifies": "qualify", "qualified": "qualify", "qualifying": "qualify",
@@ -103,7 +103,7 @@ _IRREG = {
     "sold": "sell", "selling": "sell", "calling": "call", "called": "call", "calls": "call",
     "info": "information", "infos": "information", "details": "detail", "shuts": "shut", "shutting": "shut",
     "ends": "end", "ended": "end", "ending": "end", "expires": "expire", "expired": "expire", "expiring": "expire",
-    "locations": "location", "took": "take", "taken": "take", "takes": "take", "taking": "take",
+    "took": "take", "taken": "take", "takes": "take", "taking": "take",
 }
 
 

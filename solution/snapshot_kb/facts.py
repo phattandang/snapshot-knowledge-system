@@ -4,10 +4,11 @@ from __future__ import annotations
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Optional
 from urllib.parse import urlparse
 
-from .pages import AUTHORITY, PageDoc, page_path
+from .pages import AUTHORITY, PageDoc
 from .textutil import tokens
 
 _ROUTING = re.compile(r"routing (?:number|#|no\.?)[^0-9\n]{0,40}(\d{9})\b", re.I)
@@ -140,10 +141,10 @@ class LinkIndex:
         return out
 
     # what members call things vs. what the site's buttons say
-    _SYN = {"member": ("join",), "sign": ("join", "enroll"), "signup": ("join", "enroll"), "enroll": ("join",),
+    _SYN = MappingProxyType({"member": ("join",), "sign": ("join", "enroll"), "signup": ("join", "enroll"), "enroll": ("join",),
             "register": ("join", "enroll"), "locator": ("location", "locate", "find"), "become": ("join",),
             "location": ("locator", "branch"), "atm": ("location",), "apply": ("application",),
-            "login": ("log", "shine"), "mortgage": ("home",), "cd": ("certificate",), "car": ("auto",)}
+            "login": ("log", "shine"), "mortgage": ("home",), "cd": ("certificate",), "car": ("auto",)})
 
     def search(self, query_tokens: list[str], idf, k: int = 5) -> list[tuple[float, str, list]]:
         q = set(query_tokens)
@@ -187,7 +188,7 @@ class LinkIndex:
                 agg[base] += s - prev
                 pages[base] = [(x, p) for x, p in pages[base] if p is not pg] + [(s, pg)]
             full[base][href] += 1
-        ranked = sorted(agg.items(), key=lambda kv: (-_combine(kv[1], pages[kv[0]]), kv[0]))
+        ranked = sorted(agg.items(), key=lambda kv: (-_combine(pages[kv[0]]), kv[0]))
         out = []
         for base, _ in ranked[:k]:
             best = max(x for x, _ in pages[base])
@@ -196,7 +197,7 @@ class LinkIndex:
         return out
 
 
-def _combine(total: float, pages: list) -> float:
+def _combine(pages: list) -> float:
     best = max((x for x, _ in pages), default=0.0)
     return best * (1.0 + 0.15 * min(len(pages), 6))
 
