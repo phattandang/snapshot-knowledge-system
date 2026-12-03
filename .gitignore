@@ -1,0 +1,16 @@
+results/
+__pycache__/
+*.pyc
+.DS_Store
+.env
+.env.*
+.venv/
+venv/
+
+# The supplied website snapshots are shared for this event only and must not be redistributed.
+# Copy the kit's snapshots_zip/ folder here before running the scorer; it unpacks into snapshots/.
+snapshots_zip/
+snapshots/0*/
+
+# stray copy of the kit created when the participant zip was extracted
+hackathon-knowledge-kit-participant/

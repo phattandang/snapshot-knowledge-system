@@ -1,0 +1,2 @@
+# The submission in solution/ uses the Python standard library only (Python 3.9+; tested on 3.11 and 3.13).
+# No third-party packages, no API keys, no network access.
