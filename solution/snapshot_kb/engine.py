@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -9,8 +10,8 @@ from .branches import Branch, extract_branches
 from .facts import FeeBook, LinkIndex, OrgFacts, href_base
 from .pages import PageDoc, Passage, parse_page, url_key
 from .rateqa import MIN_WORDS, RateAnswer, answer_rate, parse_rate_query
-from .rates import DEPOSIT, PRODUCT_NAMES, RateBook, RateRow, source_rank
-from .retrieval import Hit, PassageIndex, qtokens
+from .rates import DEPOSIT, PRODUCT_NAMES, RateBook, RateRow, digits_for_words, source_rank
+from .retrieval import Hit, PassageIndex, is_expired_offer, qtokens
 from .textutil import (MONTHS, STOP, first_sentences, fix_unicode, month_end, pretty_date, split_sentences, stem,
                        tokens, uniq, words)
 
@@ -18,7 +19,7 @@ REFUSAL = ("I don't know. That isn't listed on Dupaco's website, so I can't conf
            "Please contact Dupaco directly for help.")
 
 RATE_INTENT = re.compile(
-    r"\b(rates?|aprs?|apys?|yields?|percent(?:age)?)\b|%|\binterest\b(?! in\b)(?!ed\b)|\bdividends?\b|"
+    r"\b(rates?|aprs?|apys?|yields?)\b|\bpercent(?:age)?\b(?!\s+of\b)|%|\binterest\b(?! in\b)(?!ed\b)|\bdividends?\b|"
     r"how much (?:will|would|do|does|can) (?:i|my|it|we) (?:earn|make)", re.I)
 
 
@@ -29,20 +30,28 @@ class Draft:
     confident: bool = True
     note: Optional[str] = None
     tag: str = ""                                    # which handler answered (debugging aid)
+    snapshot_id: Optional[str] = None                # the snapshot the answer was read from
 
 
 class SnapshotKB:
-    def __init__(self, snapshot_id: str, taken_on: str, pages: list[PageDoc]):
+    def __init__(self, snapshot_id: str, taken_on: str, pages: list[PageDoc], carried: Optional[list] = None):
         self.id = snapshot_id
         self.date = taken_on
         self.pages = pages
+        # Pages an earlier crawl had but this one does not. They are searched as a last resort (and the answer
+        # says so), but never used for rates, links, branch data or contradictions: a page that vanished may
+        # simply be out of date.
+        self.carried = carried or []
+        self.carried_ids = {id(p) for p in self.carried}
         self.by_base = {href_base(p.url): p for p in pages}
         self.book = RateBook(pages)
-        self.index = PassageIndex(pages)
+        self.index = PassageIndex(pages + self.carried, carried_ids=self.carried_ids)
         self.branches = extract_branches(pages)
         self.facts = OrgFacts(pages)
         self.links = LinkIndex(pages)
         self.fees = FeeBook(pages)
+        if not self.fees.items and self.carried:
+            self.fees = FeeBook(self.carried)
         # recurring articles ("... results", "... results-2", "... results-3"): editions of the same story
         self.series: dict = {}
         for p in pages:
@@ -63,51 +72,92 @@ class Query:
         self.low = self.text.lower()
         self.toks = qtokens(self.text)
         self.wordset = set(words(self.text))
+        self.kb = None
+        self.rate_fallback = None        # set when a rate question must be answered from page text
 
 
 # =========================================================================== engine
 
 class Engine:
+    CACHE_SIZE = 4096
+
     def __init__(self):
         self.kbs: list[SnapshotKB] = []
-        self._cache: dict = {}
-        self._last_live: dict = {}        # url -> last version of the page that still had real content
+        self._cache: "OrderedDict" = OrderedDict()
 
     # ----------------------------------------------------------------- ingest
     _ENDED = re.compile(r"this offer has ended|this offer has expired|offer is no longer available", re.I)
 
     def ingest(self, snapshot) -> None:
+        sid = str(getattr(snapshot, "snapshot_id", "") or "")
+        taken_on = str(getattr(snapshot, "taken_on", "") or "")[:10]
         docs = []
-        for p in snapshot.pages:
-            docs.append(parse_page(p.url, p.title, p.markdown, p.fetched_at or snapshot.taken_on,
-                                   snapshot.snapshot_id, snapshot.taken_on))
-        # A promotion that ended: the URL now only says "this offer has ended". Remember what the page used
-        # to promote (from the last snapshot in which it was live) so a question about that promotion is
-        # answered with "it has ended" instead of with whatever stale copy still mentions it.
-        for d in docs:
-            base = href_base(d.url)
-            if self._ENDED.search(d.text[:400]):
-                live = self._last_live.get(base)
-                if live is not None and not d.path.endswith("offer-expired"):
-                    what = live.h1 or live.title
-                    gist = " ".join(s for ps in live.passages[:6] for s in split_sentences(ps.text.replace("\n", " "))
-                                    if not re.search(r"\d|https?://", s))[:700]
-                    d.passages.insert(0, Passage(
-                        page=d, heading=d.title, order=-1,
-                        text=(f"Sorry ... this offer has ended. The promotion that used to be on this page "
-                              f"(\"{what}\") is no longer available; the page was replaced by an "
-                              f"\"offer has ended\" notice. What the promotion was about: {gist}")))
-            else:
-                self._last_live[base] = d
-        kb = SnapshotKB(snapshot.snapshot_id, snapshot.taken_on, docs)
-        self.kbs.append(kb)
+        for p in list(getattr(snapshot, "pages", None) or []):
+            try:
+                url = getattr(p, "url", None)
+                if not url or not isinstance(url, str):
+                    continue
+                md = getattr(p, "markdown", "") or ""
+                docs.append(parse_page(url, str(getattr(p, "title", "") or ""), md if isinstance(md, str) else str(md),
+                                       str(getattr(p, "fetched_at", "") or taken_on), sid, taken_on))
+            except Exception:
+                continue                       # one malformed page must not abort the whole snapshot
+        earlier = [k for k in self.kbs if k.date < taken_on and k.id != sid]
+        # the newest earlier version of every page, current or itself carried
+        prev: dict = {}
+        for k in sorted(earlier, key=lambda k: k.date):
+            for pg in k.carried + k.pages:
+                prev[href_base(pg.url)] = pg
+        self._mark_ended_offers(docs, earlier)
+        here = {href_base(d.url) for d in docs}
+        carried = [pg for base, pg in sorted(prev.items())
+                   if base not in here and pg.kind not in ("listing", "promo") and not self._ENDED.search(pg.text[:400])]
+        kb = SnapshotKB(sid, taken_on, docs, carried)
+        self.kbs = [k for k in self.kbs if k.id != sid] + [kb]      # re-ingesting a snapshot replaces it
         self.kbs.sort(key=lambda k: k.date)
         self._cache.clear()
 
+    def _mark_ended_offers(self, docs: list, earlier: list) -> None:
+        """A promotion that ended: the URL now only says "this offer has ended". Remember what the page used to
+        promote (from the newest earlier snapshot in which it was live) so a question about that promotion is
+        answered with "it has ended" instead of with whatever stale copy still mentions it."""
+        for d in docs:
+            if not self._ENDED.search(d.text[:400]) or d.path.endswith("offer-expired"):
+                continue
+            base = href_base(d.url)
+            live = None              # the newest earlier version in which the promotion was still live
+            for k in sorted(earlier, key=lambda k: k.date, reverse=True):
+                cand = next((pg for pg in k.pages + k.carried if href_base(pg.url) == base), None)
+                if cand is not None and not self._ENDED.search(cand.text[:400]):
+                    live = cand
+                    break
+            if live is None:
+                continue
+            what = live.h1 or live.title
+            gist = " ".join(x for ps in live.passages[:6] for x in split_sentences(ps.text.replace("\n", " "))
+                            if not re.search(r"\d|https?://", x))[:700]
+            d.passages.insert(0, Passage(
+                page=d, heading=d.title, order=-1,
+                text=(f"Sorry ... this offer has ended. The promotion that used to be on this page "
+                      f"(\"{what}\") is no longer available; the page was replaced by an "
+                      f"\"offer has ended\" notice. What the promotion was about: {gist}")))
+
     # ----------------------------------------------------------------- snapshot selection
+    @classmethod
+    def _norm_date(cls, s: str) -> Optional[str]:
+        """ISO date for the many ways a caller might write `as_of` (None if it cannot be read or is not a date)."""
+        d = cls._parse_date(s)
+        if d is None:
+            return None
+        try:
+            import datetime
+            datetime.date(int(d[:4]), int(d[5:7]), int(d[8:10]))
+        except ValueError:
+            return None
+        return d
+
     @staticmethod
-    def _norm_date(s: str) -> Optional[str]:
-        """ISO date for the many ways a caller might write `as_of` (None if it cannot be read)."""
+    def _parse_date(s: str) -> Optional[str]:
         s = s.strip()
         m = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})", s)
         if m:
@@ -170,11 +220,14 @@ class Engine:
 
     # ----------------------------------------------------------------- public
     def answer(self, question: str, as_of: Optional[str] = None) -> Draft:
-        key = (question, as_of)
+        key = (question, None if as_of is None else str(as_of))
         if key in self._cache:
+            self._cache.move_to_end(key)
             return self._cache[key]
         d = self._answer(question, as_of)
         self._cache[key] = d
+        if len(self._cache) > self.CACHE_SIZE:
+            self._cache.popitem(last=False)
         return d
 
     def _answer(self, question: str, as_of: Optional[str]) -> Draft:
@@ -185,14 +238,21 @@ class Engine:
             return Draft(REFUSAL, confident=False)
         eff_as_of = as_of or self.implied_as_of(q.text)
         kb = self.kb_for(eff_as_of)
+        q.kb = kb
         for handler in (self.h_routing, self.h_org_stats, self.h_contact, self.h_hours, self.h_branch_info, self.h_link,
                         self.h_fees,
                         self.h_rates, self.h_generic):
             d = handler(kb, q)
             if d is not None:
                 d.tag = d.tag or handler.__name__
+                d.snapshot_id = kb.id
+                asked = self._norm_date(str(eff_as_of)) if eff_as_of else None
+                if asked and asked < self.kbs[0].date:
+                    early = (f"No snapshot is that old; answered from the earliest one ({self.kbs[0].date}), so this "
+                             f"may not reflect the website on {asked}.")
+                    d.note = f"{d.note} {early}" if d.note else early
                 return d
-        return Draft(REFUSAL, confident=False)
+        return Draft(REFUSAL, confident=False, snapshot_id=kb.id)
 
     # ----------------------------------------------------------------- handlers: routing number
     def h_routing(self, kb: SnapshotKB, q: Query) -> Optional[Draft]:
@@ -540,17 +600,32 @@ class Engine:
         if not intent and rq.products and all(p in DEPOSIT or p == "checking" for p in rq.products):
             # "what does the 17-month jumbo certificate pay?" asks for a rate without saying "rate"
             intent = bool(self._PAY_WORDS.search(q.low)) and not self._PAYMENT_Q.search(q.low)
+        if (not intent and rq.products and self._STILL_Q.search(q.low) and not rq.unlisted
+                and (rq.term or rq.flags & {"special", "jumbo"}) and not rq.amounts
+                and not re.search(r"\b(?:promotion|offer|bonus|cash|reward|giveaway)s?\b", q.low)):
+            # "is the 25-month special still offered?" -> the current rate tables answer it (or it is gone)
+            intent = True
         if not intent:
             return None
         if not rq.products:
             if rq.unlisted and re.search(r"\b(rates?|aprs?|apys?|interest)\b|%", q.low):
                 return Draft("I don't know the rate for that product: Dupaco's website doesn't publish one, and I don't want "
                              "to guess. Please contact Dupaco or speak with a lender for a current quote.", [], False)
+            if RATE_INTENT.search(q.low):
+                q.rate_fallback = rq         # a rate for something no rate table names: only a stated % will do
             return None
         res = answer_rate(kb.book, rq, q.text)
         if res is None:
             return None
         if res.refused:
+            if res.reason == "no_rows":
+                # no rate table on this site covers the product: look for a rate stated in the page text,
+                # but only accept an answer that actually contains one (see _rate_from_text)
+                q.rate_fallback = rq
+                return None
+            gone = self._listed_before(kb, rq, q)
+            if gone is not None:
+                return gone
             return Draft(res.text, [], False)
         srcs = []
         seen = set()
@@ -569,6 +644,26 @@ class Engine:
             if hist:
                 text = hist
         return Draft(text, srcs[:7], True, note)
+
+    def _listed_before(self, kb: SnapshotKB, rq, q: Query) -> Optional[Draft]:
+        """A rate the current tables no longer have, but an earlier snapshot did (an ended special, a dropped
+        term): say it is no longer listed. No digits in the text, so it still reads as a clean refusal and never
+        repeats the old value."""
+        for k in sorted((k for k in self.kbs if k.date < kb.date), key=lambda k: k.date, reverse=True):
+            try:
+                old = answer_rate(k.book, rq, q.text)
+            except Exception:
+                continue
+            if old is not None and not old.refused and old.rows:
+                page = old.rows[0].page
+                text = ("That rate is no longer listed. It appeared in Dupaco's published rates in earlier versions of "
+                        "the website, but the current rate tables no longer include it, so the offer has most likely "
+                        "ended. Please contact Dupaco for the rates available today.")
+                note = (f"Last seen in the {pretty_date(k.date)} snapshot on {page.path}; absent from the rate tables "
+                        f"of the {pretty_date(kb.date)} snapshot.")
+                return Draft(text, [(page.url, "no longer listed in current rates")], False, note,
+                             tag="h_rates no longer listed")
+        return None
 
     # Only an explicit question about change gets history; "what is the rate?" never repeats old values.
     _CHANGE_Q = re.compile(
@@ -662,9 +757,12 @@ class Engine:
         elif self._STILL_Q.search(q.low):
             # "is the X offer still available?" -> a page that now says "this offer has ended" is the answer
             prior = lambda p: 1.8 if self._ENDED.search(p.passages[0].text[:200] if p.passages else "") else 1.0  # noqa: E731
-        hits = kb.index.search(q.text, k=10, prior=prior)
+        expired_factor = 1.0 if self._STILL_Q.search(q.low) else None
+        hits = kb.index.search(q.text, k=10, prior=prior, expired_factor=expired_factor)
         if not hits:
             return Draft(REFUSAL, confident=False)
+        if q.rate_fallback is not None:
+            return self._rate_from_text(kb, q, hits)
         # the answer has to be of the right kind (an amount for "how much", a date for "when" ...)
         typed = [h for h in hits[:6] if h.score >= 0.5 * hits[0].score and self._type_ok(q, h.passage.text)]
         if not typed:
@@ -716,7 +814,46 @@ class Engine:
                 srcs.append((urls[0], defn[:200]))
         if self._HOWTO.search(q.text) and kb.facts.phone and kb.facts.phone not in text:
             text += f"\nFor help, you can also call Dupaco at {kb.facts.phone}."
+        if id(top.passage.page) in kb.carried_ids:
+            seen = pretty_date(top.passage.page.snapshot_date)
+            text += (f"\n(Note: this comes from a page that was on the website in the {seen} crawl but is missing from "
+                     f"the latest one, so it may be out of date.)")
+            note = ((note + " ") if note else "") + f"Source page last seen in the {seen} snapshot."
         return Draft(text, srcs, True, note, tag=f"h_generic cov={top.coverage:.2f}")
+
+    def _rate_from_text(self, kb: SnapshotKB, q: Query, hits: list) -> Draft:
+        """A rate question no rate table answers: quote the line of a current page that states it, if any."""
+        rq = q.rate_fallback
+        term_rx = None
+        if rq.term:
+            n = rq.term
+            alts = [rf"{n}\s*-?\s*(?:months?|mo\b)"]
+            if n % 12 == 0:
+                alts.append(rf"{n // 12}\s*-?\s*(?:years?|yr\b)")
+            term_rx = re.compile(r"(?<![\d.])(?:" + "|".join(alts) + ")", re.I)
+        pct = re.compile(r"\d\s*%")
+        core = set(q.toks)
+        for h in hits[:6]:
+            p = h.passage
+            if id(p.page) in kb.carried_ids or h.score < 0.4 * hits[0].score or h.coverage < 0.45:
+                continue
+            units = [u for u in kb.index.units(p.text) if pct.search(u)]
+            if term_rx is not None:
+                units = [u for u in units if term_rx.search(digits_for_words(u))]
+            units = [u for u in units if not is_expired_offer(u, kb.date)]
+            # the line itself must be about the question, not merely sit on a page that is
+            head = set(qtokens(p.heading)) if p.heading not in (p.page.title, p.page.h1) else set()
+            units = [u for u in units if len(core & (set(qtokens(u)) | head)) >= min(2, len(core))]
+            if not units:
+                continue
+            units.sort(key=lambda u: -sum(kb.index.idf_of(t) for t in core if t in set(qtokens(u))))
+            best = re.sub(r"^\d\s+(?=[A-Z])", "", units[0])          # leading footnote marker ("1 For a ...")
+            best = best if len(best) <= 400 else first_sentences(best, 400)
+            return Draft(best, [(p.page.url, best[:200])], True,
+                         "No rate table on the site covers this product; quoted from the page text.",
+                         tag="h_generic rate from text")
+        return Draft("I don't know the rate for that: it isn't listed in Dupaco's published rates, and I don't want to "
+                     "guess. Please contact Dupaco for a current quote.", [], False, tag="h_generic rate not found")
 
     def _confident(self, kb: SnapshotKB, q: Query, top: Hit) -> bool:
         if top.coverage < 0.55:

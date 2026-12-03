@@ -231,13 +231,16 @@ class RateAnswer:
     rows: list
     refused: bool = False
     note: Optional[str] = None
+    # why it was refused: "unlisted" (a product the site publishes no rate for), "no_rows" (no rate table on
+    # this site covers the product at all), "qualifier" (the product is there, but not that term / tier)
+    reason: str = ""
 
 
-def _refuse(what: str = "") -> RateAnswer:
+def _refuse(what: str = "", reason: str = "qualifier") -> RateAnswer:
     thing = f" for {what}" if what else ""
     return RateAnswer(text=(f"I don't know the rate{thing}: it isn't listed in Dupaco's published rate tables, and I don't "
                             "want to guess. Please contact Dupaco or speak with a lender for a current quote."),
-                      rows=[], refused=True)
+                      rows=[], refused=True, reason=reason)
 
 
 def _eff_text(rows: list) -> str:
@@ -312,7 +315,7 @@ def answer_rate(book: RateBook, rq: RateQuery, question: str) -> Optional[RateAn
                 p in ("credit_card",) for p in products):
             keep = False
         if not keep:
-            return _refuse("that product")
+            return _refuse("that product", reason="unlisted")
 
     answers, all_rows, notes = [], [], []
     for prod in products:
@@ -346,7 +349,7 @@ def _answer_product(book: RateBook, rq: RateQuery, prod: str, low: str) -> Optio
         if not rows and rq.business:
             return _refuse(f"a business {PRODUCT_NAMES.get(prod, prod)}")
     if not rows:
-        return _refuse(PRODUCT_NAMES.get(prod, prod)) if prod not in ("checking",) else None
+        return _refuse(PRODUCT_NAMES.get(prod, prod), reason="no_rows") if prod not in ("checking",) else None
 
     if rq.wants_min:
         return _answer_minimum(rows, prod)
@@ -384,6 +387,12 @@ def _answer_product(book: RateBook, rq: RateQuery, prod: str, low: str) -> Optio
             rows = _select(rows, lambda r: "roth" in r.flags) or rows
         if "traditional" in rq.flags and "roth" not in rq.flags:
             rows = _select(rows, lambda r: "traditional" in r.flags) or rows
+    if prod == "heloc" and "intro" in rq.flags:
+        # an introductory HELOC rate is its own fact: never answer it with the standard rate
+        sel = _select(rows, lambda r: "intro" in r.flags)
+        if sel is None:
+            return _refuse("an introductory HELOC rate")
+        rows = sel
     if prod == "credit_card":
         if "platinum" in rq.flags and "rewards" not in rq.flags:
             rows = _select(rows, lambda r: "platinum" in r.variant) or rows
@@ -590,8 +599,9 @@ def _render_rows(rows, rq, prod, want) -> RateAnswer:
         else:
             if len(rs) == 1:
                 r = rs[0]
-                segs.append(f"The {name} rate for {r.label} is as low as {describe_values(r, want)}." if r.label
-                            else f"The {name} rate is as low as {describe_values(r, want)}.")
+                v = describe_values(r, want).rstrip(". ")
+                segs.append(f"The {name} rate for {r.label} is as low as {v}." if r.label
+                            else f"The {name} rate is as low as {v}.")
             else:
                 body = "; ".join(_row_phrase(r, want) for r in rs)
                 segs.append(f"Current {name} rates (as low as): {body}.")

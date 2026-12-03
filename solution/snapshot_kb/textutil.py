@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 from typing import Iterable, Optional
 
 # --------------------------------------------------------------------------- unicode / markdown
@@ -106,6 +107,7 @@ _IRREG = {
 }
 
 
+@lru_cache(maxsize=262144)
 def stem(w: str) -> str:
     if w in _IRREG:
         return _IRREG[w]
@@ -137,13 +139,19 @@ def words(text: str) -> list[str]:
     return out
 
 
-def tokens(text: str, keep_stop: bool = False) -> list[str]:
+@lru_cache(maxsize=131072)
+def _tokens(text: str, keep_stop: bool) -> tuple:
     out = []
     for w in words(text):
         if not keep_stop and w in STOP:
             continue
         out.append(stem(w))
-    return out
+    return tuple(out)
+
+
+def tokens(text: str, keep_stop: bool = False) -> list[str]:
+    # memoised: most pages are identical across snapshots, so the same passages are tokenised again and again
+    return list(_tokens(text, keep_stop))
 
 
 # --------------------------------------------------------------------------- dates

@@ -14,3 +14,6 @@ snapshots/0*/
 
 # stray copy of the kit created when the participant zip was extracted
 hackathon-knowledge-kit-participant/
+
+# the organizers' assignment brief: not needed to run or grade the solution
+Knowledge-Hackathon-Assignment.pdf

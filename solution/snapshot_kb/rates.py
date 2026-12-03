@@ -453,10 +453,11 @@ def describe_values(r: RateRow, want: str = "") -> str:
                          f"during the introductory period")
     else:
         rate, apr = v.get("rate", ""), v.get("apr", "")
+        apr_txt = apr if re.search(r"\bAPR\b", apr, re.I) else f"{apr} APR"     # a sentence-like cell says "APR" itself
         if rate and apr:
-            parts.append(f"{apr} APR" if want == "apr" else f"{rate} rate, {apr} APR")
+            parts.append(apr_txt if want == "apr" else f"{rate} rate, {apr_txt}")
         elif apr:
-            parts.append(f"{apr} APR")
+            parts.append(apr_txt)
         elif rate:
             parts.append(f"{rate} rate")
     return ", ".join(p for p in parts if p)

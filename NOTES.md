@@ -13,8 +13,9 @@ python harness/run_eval.py --submission solution --eval eval/public_eval.jsonl
 | Accuracy (`qa_score`) | 0.969 (starter: 0.093) |
 | Stale-trap hits | 0 |
 | Consistency (paraphrase groups / repeat pass) | 1.0 / 1.0 |
-| Answer latency p95 | ~0.05 s |
-| Ingest, all five snapshots | ~17–21 s |
+| Answer latency p95 | ~0.04 s |
+| Ingest, all five snapshots | ~16 s |
+| Harness self-test site (`harness/selftest`, a different, synthetic site) | 1.0 overall (answers and conflicts) |
 
 The one practice item not at full marks (`dup-005`) has an empty `must_include` list, so without the
 optional LLM judge it scores 0 for every submission.
@@ -24,7 +25,14 @@ the same scorer (`tests/reworded_eval.jsonl`, 78 rewordings plus the originals; 
 48 more). On first run they scored 0.946 and 0.962; both now score 1.0 with 0 trap hits. The misses in both
 were used to fix the system, so treat them as regression tests, not as an estimate of the hidden score.
 `tests/smoke_test.py` checks the contract and edge cases (calls before ingest, odd `as_of` formats, empty or
-non-English questions, determinism across two independent builds).
+non-English questions, determinism across two independent builds). `tests/robustness_test.py` feeds hostile
+input — malformed page objects, empty snapshots, 100,000-character questions, markup built to stress the
+regular expressions, non-string questions and dates — and checks that every call returns quickly without
+raising.
+
+The harness self-test site matters because it is *not* the credit union's site: it states rates as plain
+text lines, not tables, and drops a page between snapshots. An audit run against it scored 0.20, which led to
+the text-based fallbacks below; it now scores 1.0.
 
 ## Why no LLM
 
@@ -37,9 +45,9 @@ site) rather than rephrased.
 ## How it works
 
 **1. Ingest: keep history, not just the latest copy.** Every snapshot becomes its own knowledge base
-(`knowledge/engine.py: SnapshotKB`); nothing is overwritten. Each page is parsed (`knowledge/pages.py`) into:
+(`snapshot_kb/engine.py: SnapshotKB`); nothing is overwritten. Each page is parsed (`snapshot_kb/pages.py`) into:
 
-- **rate tables** → one structured row per fact, with its qualifiers made explicit (`knowledge/rates.py`):
+- **rate tables** → one structured row per fact, with its qualifiers made explicit (`snapshot_kb/rates.py`):
   product, variant (special / regular, purchase / refinance), term in months, balance or loan-amount band,
   model-year band, jumbo, Roth / Traditional, personal / business, plus the table's own
   "Rates are effective as of …" date;
@@ -54,7 +62,14 @@ Answers are cached per `(question, as_of)`, so asking twice is identical by cons
 
 **3. `as_of`.** A dated question is answered from the newest snapshot taken on or before that date, using
 exactly the same code path — so "the 10-month jumbo special as of May 2026" reads the May tables (3.90% APY)
-and never sees September's 4.00%. A date written inside the question ("… as of June 2026") is honoured too.
+and never sees September's 4.00%. A date written inside the question ("… as of June 2026") is honoured too,
+and is not treated as a word the answer must contain. A date before the first snapshot is answered from the
+earliest one, and the answer's note says so; an unreadable date means "now".
+
+**4. Pages that vanish.** A page an earlier crawl had but a later one does not is kept as background for that
+later snapshot. It is searched only as a last resort (its passages score at 0.45×), the answer says the page
+was missing from the latest crawl, and it is never used for rates, links, branch data or contradictions.
+Promotional pages are not carried forward: a promotion that disappears has most likely ended.
 
 ## How "current" is decided (the rules)
 
@@ -79,7 +94,15 @@ and never sees September's 4.00%. A date written inside the question ("… as of
    edition is used (Forbes: "fifth time", not "fourth").
 6. **Ended promotions are remembered as ended.** When a URL that used to carry an offer now says "this
    offer has ended", the system keeps what the page was about and answers with the ended notice.
-7. **Stale values are never repeated in the answer text.** When sources disagree, the losing value and the
+7. **Expired offers rank last.** A passage saying an offer "ended" or "expired", or giving an end date that
+   is already past at that snapshot's date, scores at 0.3× — unless the question asks whether something is
+   still available, when that passage is exactly the answer.
+8. **A rate that disappeared is reported as gone.** If the current tables lack a rate an earlier snapshot
+   listed (the 25-month certificate special, the HELOC introductory rate), the answer says it is no longer
+   listed and has most likely ended. It does not repeat the old value.
+9. **Rates stated only in text.** When no rate table covers the product, the answer must be a line of a
+   current page that actually states a percentage (and the asked term, if any); otherwise "I don't know".
+10. **Stale values are never repeated in the answer text.** When sources disagree, the losing value and the
    reason go in `conflict_note`, not in `text`.
 
 ## Honesty
@@ -90,13 +113,16 @@ passage containing an amount, count or date; or the best passage covers too litt
 
 ## `conflicts()`
 
-`knowledge/conflicts.py` reports contradictions in three families, each with every competing value, the
+`snapshot_kb/conflicts.py` reports contradictions in four families, each with every competing value, the
 pages they came from, the value believed correct and why:
 
 - **rate facts** shown with different values on different pages of the latest snapshot, or re-priced
   between snapshots (auto loans, mortgages, 1st Rate Checking, special certificates);
 - **organisation facts** that differ across dated press releases (branch count);
-- **recurring articles** whose editions disagree (Forbes recognition count).
+- **recurring articles** whose editions disagree (Forbes recognition count);
+- **facts stated as plain text** (`label: value` lines with a rate or fee) that a page changed between
+  snapshots, or that two current pages state differently. None occur on the credit union's site; this is
+  what finds the self-test site's contradiction.
 
 It lists 14 contradictions rather than hundreds of table cells: the loan-amount tiers of one mortgage term
 are one entry, and the long tail of a stale table (older model-year auto tiers, 15/20-year mortgage rows) is
@@ -105,7 +131,10 @@ one entry per table. Tiers and terms are never reported as conflicts with each o
 ## Known limits
 
 - Free-form answers are extractive: they quote the best passage(s), so wording is the site's, and a
-  question whose words overlap an unrelated passage can still be answered with the wrong passage.
+  question whose words overlap an unrelated passage can still be answered with the wrong passage. For
+  example "What's Dupaco's stock price?" or "What is the CEO's salary?" get a loosely related passage
+  instead of "I don't know". I measured a stricter rule (all key words in one sentence) on 160 questions: it
+  does not separate these from questions that must be answered, so I did not add it.
 - "Does Dupaco offer X?" questions about things the site only mentions in a blog post are answered from
   that post rather than refused.
 - Branch hours exist on the site only inside press releases for seven branches; other branches are refused.
@@ -116,18 +145,31 @@ one entry per table. Tiers and terms are never reported as conflicts with each o
 ## Layout
 
 ```
-solution/solution.py            build() + the three contract methods
-solution/knowledge/engine.py    snapshot selection, handler chain, retrieval answers, refusals
-solution/knowledge/pages.py     markdown -> tables, passages, links, page type / authority
-solution/knowledge/rates.py     rate rows with explicit qualifiers, authority-aware lookup
-solution/knowledge/rateqa.py    rate questions -> the right row(s), or "not listed"
-solution/knowledge/retrieval.py BM25 + authority / recency priors, query-focused excerpts
-solution/knowledge/branches.py  branch addresses, phones, hours
-solution/knowledge/facts.py     routing number, contact facts, link index, fee schedule
-solution/knowledge/conflicts.py contradiction detection and resolution
-tests/smoke_test.py             contract / edge-case checks (python tests/smoke_test.py)
-tests/reworded_eval*.jsonl      my own rewordings of the practice questions, same format as eval/
+solution/solution.py              build() + the three contract methods
+solution/snapshot_kb/engine.py    snapshot selection, handler chain, retrieval answers, refusals
+solution/snapshot_kb/pages.py     markdown -> tables, passages, links, page type / authority
+solution/snapshot_kb/rates.py     rate rows with explicit qualifiers, authority-aware lookup
+solution/snapshot_kb/rateqa.py    rate questions -> the right row(s), or "not listed"
+solution/snapshot_kb/retrieval.py BM25 + authority / recency / expiry priors, query-focused excerpts
+solution/snapshot_kb/branches.py  branch addresses, phones, hours
+solution/snapshot_kb/facts.py     routing number, contact facts, link index, fee schedule
+solution/snapshot_kb/conflicts.py contradiction detection and resolution
+tests/smoke_test.py               contract / edge-case checks
+tests/robustness_test.py          hostile input: malformed pages, huge questions, odd types
+tests/reworded_eval*.jsonl        my own rewordings of the practice questions, same format as eval/
 ```
 
 The supplied snapshots are not in this repository (they must not be redistributed). Copy the kit's
-`snapshots_zip/` folder next to `harness/` before running; the scorer unpacks it on first run.
+`snapshots_zip/` folder next to `harness/` before running; the scorer unpacks it on first run. Then:
+
+```bash
+python harness/run_eval.py --submission solution --eval eval/public_eval.jsonl
+python harness/run_eval.py --submission solution --snapshots harness/selftest/snapshots \
+    --eval harness/selftest/eval.jsonl --conflicts-gold harness/selftest/conflicts_gold.json
+python tests/smoke_test.py && python tests/robustness_test.py
+```
+
+Security: the solution reads only the snapshot objects it is given. It makes no network calls, runs no
+`eval`/`exec`/`pickle`/subprocess, writes no files, and needs no secrets. Every `answer()` and `conflicts()`
+call is guarded so a bad input yields an honest "I don't know" rather than an exception, and questions are
+capped at 2,000 characters to bound regular-expression work.

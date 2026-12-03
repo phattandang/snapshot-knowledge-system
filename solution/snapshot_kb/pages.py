@@ -62,6 +62,8 @@ def classify(url: str) -> str:
         return "legal"
     if path.endswith("-lp") or path in _PROMO_PATHS:
         return "promo"
+    if re.search(r"(?:^|[/-])(?:promos?|promotions?|specials?|special-offers?|offers?)(?:[/-]|$)", path):
+        return "promo"
     return "product"
 
 
@@ -154,6 +156,7 @@ def clean_cell(c: str) -> str:
     c = _FOOT_AFTER_PCT.sub(r"\1", c)
     c = _FOOT_AFTER_PAREN.sub(")", c)
     c = re.sub(r"\s*\*{1,3}$", "", c)
+    c = re.sub(r"(?<=[.!])\s+\d$", "", c)          # footnote marker after a sentence: "... will apply. 4"
     return c.strip()
 
 

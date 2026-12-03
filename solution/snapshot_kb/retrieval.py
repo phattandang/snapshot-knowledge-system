@@ -7,7 +7,8 @@ from collections import Counter, defaultdict
 from typing import Callable, Optional
 
 from .pages import AUTHORITY, PageDoc, Passage
-from .textutil import STOP, stem, tokens, words
+from .rates import digits_for_words
+from .textutil import STOP, parse_num_date, stem, tokens, words
 
 # query-side synonyms (stemmed form -> extra stemmed terms, weighted lower than the original)
 SYN = {
@@ -58,9 +59,18 @@ _REWRITES = [
 ]
 
 
+_MONTH_ALT = ("jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|"
+              "oct(?:ober)?|nov(?:ember)?|dec(?:ember)?")
+# "as of May 2026", "in January 2026", "on June 9, 2026", "2026-05-31": which snapshot to read, not what to match
+_DATE_PHRASE = re.compile(r"\b(?:(?:as of|in|during|on|for|from|by|since|back in|at the end of|end of)\s+)?"
+                          rf"(?:{_MONTH_ALT})\.?\s+(?:\d{{1,2}}(?:st|nd|rd|th)?,?\s+)?(?:19|20)\d\d\b|"
+                          r"\b(?:as of\s+)?(?:19|20)\d\d-\d\d(?:-\d\d)?\b", re.I)
+
+
 def qtokens(query: str) -> list[str]:
     """Tokens of a question after mapping member vocabulary onto site vocabulary."""
-    q = query
+    q = _DATE_PHRASE.sub(" ", query)         # dates choose the snapshot; they are not words to look for
+    q = digits_for_words(q)                  # "six month" -> "6 month", as the site writes it
     for rx, rep in _REWRITES:
         if rx.search(q):
             q = q + rep
@@ -69,6 +79,27 @@ def qtokens(query: str) -> list[str]:
         if t not in out:
             out.append(t)
     return out
+
+
+# "offer ended 2025-09-30", "this promotion has expired", "expires 7/31/26" (when that date has passed)
+_EXPIRED_RE = re.compile(r"\b(?:offers?|promotions?|promos?|specials?|deals?|sales?)\b[^.\n]{0,40}?\b(?:has |had |have )?"
+                         r"(?:ended|expired)\b|\b(?:offer|promotion|promo) (?:has |is )?(?:ended|expired|over)\b|"
+                         r"\bno longer (?:available|offered)\b", re.I)
+_EXPIRES_ON = re.compile(r"\b(?:expire[sd]?|ends?|ended|valid (?:through|until)|good (?:through|until)|through)\s+(?:on\s+)?"
+                         r"(\d{1,2}/\d{1,2}/\d{2,4}|20\d\d-\d\d-\d\d)", re.I)
+
+
+def is_expired_offer(text: str, as_of: str) -> bool:
+    """True if the passage says an offer has ended, or gives an end date that is before `as_of`."""
+    for m in _EXPIRED_RE.finditer(text):
+        if not re.search(r"\b(?:not|never|yet to)\b|n't\b", m.group(0), re.I):
+            return True
+    for m in _EXPIRES_ON.finditer(text):
+        raw = m.group(1)
+        d = raw if "-" in raw else parse_num_date(raw)
+        if d and as_of and d < as_of[:10]:
+            return True
+    return False
 
 
 _PHRASE_RE = re.compile(r"(?<![\w$])([A-Z][\w$'&-]*(?:\s+(?:of|the|and|for|&)\s+[A-Z][\w$'&-]*|\s+[A-Z0-9][\w$'&-]*){1,4})")
@@ -132,19 +163,28 @@ class Hit:
 class PassageIndex:
     K1, B = 1.4, 0.6
 
-    def __init__(self, pages: list[PageDoc]):
+    CARRIED_FACTOR = 0.45      # a page the latest crawl no longer has: last resort only
+    EXPIRED_FACTOR = 0.3       # a passage announcing that an offer ended / expired
+
+    def __init__(self, pages: list[PageDoc], carried_ids: Optional[set] = None):
         self.pages = pages
+        self.carried = carried_ids or set()
         self.passages: list[Passage] = []
+        self.expired: set = set()            # ids of passages about an offer that has ended
         # boilerplate ("About Dupaco ...") is repeated on ~100 press releases with different numbers;
         # only the newest dated copy is a statement about *now*.
         newest_boiler: Optional[Passage] = None
         for pg in pages:
             for p in pg.passages:
                 if p.boiler:
+                    if id(pg) in self.carried:
+                        continue
                     if pg.article_date and (newest_boiler is None or pg.article_date > newest_boiler.page.article_date):
                         newest_boiler = p
                     continue
                 self.passages.append(p)
+                if is_expired_offer(p.text, pg.snapshot_date):
+                    self.expired.add(id(p))
         self.newest_boiler = newest_boiler
         if newest_boiler is not None:
             self.passages.append(newest_boiler)
@@ -188,7 +228,7 @@ class PassageIndex:
         for ptf in self.page_tf.values():
             self.page_df.update(ptf.keys())
         self.n_pages = max(1, len(self.page_tf))
-        self.avg_page_len = (sum(self.page_len.values()) / self.n_pages) if self.page_len else 1.0
+        self.avg_page_len = ((sum(self.page_len.values()) / self.n_pages) if self.page_len else 1.0) or 1.0
         self.N = max(1, len(self.passages))
         self.avg_len = sum(self.doc_len) / self.N if self.passages else 1.0
         self.idf = {t: math.log(1.0 + (self.N - n + 0.5) / (n + 0.5)) for t, n in df.items()}
@@ -202,7 +242,9 @@ class PassageIndex:
         return self.idf.get(t, self.max_idf)
 
     def search(self, query: str, k: int = 12, page_filter: Optional[Callable[[PageDoc], bool]] = None,
-               prior: Optional[Callable[[PageDoc], float]] = None, extra_terms: Optional[dict] = None) -> list[Hit]:
+               prior: Optional[Callable[[PageDoc], float]] = None, extra_terms: Optional[dict] = None,
+               expired_factor: Optional[float] = None) -> list[Hit]:
+        expired_factor = self.EXPIRED_FACTOR if expired_factor is None else expired_factor
         qtoks = qtokens(query)
         phrases = proper_phrases(query)
         if not qtoks and phrases:                # a name made only of common words ("Thank Use")
@@ -281,6 +323,10 @@ class PassageIndex:
                         s *= 1.3
             if pg.stale_days > 20:
                 s *= 0.9
+            if id(pg) in self.carried:
+                s *= self.CARRIED_FACTOR
+            if id(p) in self.expired:
+                s *= expired_factor
             if prior:
                 s *= prior(pg)
             hits.append(Hit(s, p, coverage, matched))

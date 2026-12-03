@@ -245,10 +245,98 @@ def _series_conflicts(engine) -> list[dict]:
     return out
 
 
+# --------------------------------------------------------------------------- facts stated in plain text
+
+# "6-month certificate APY: 3.50%", "Lost debit card replacement fee: $2.50"
+_INLINE = re.compile(r"^(?P<label>[A-Za-z0-9][^:\n]{2,80}?)\s*:\s*(?P<value>[^\n]{1,90})$")
+_AMOUNT = re.compile(r"\d+(?:\.\d+)?\s*%|\$\s?\d[\d,]*(?:\.\d+)?")
+_LABEL_SKIP = re.compile(r"^(?:note|notes|example|hint|tip|disclaimer|disclosure|step \d+|q|a|faq|source|phone|fax|"
+                         r"address|routing number|https?)\b", re.I)
+
+
+def _inline_facts(page) -> list[tuple]:
+    """(key, label, value, amounts) for each 'label: value' line of a page whose value is a rate or a fee."""
+    from .retrieval import qtokens
+    out = []
+    for ln in page.text.split("\n"):
+        ln = ln.strip()
+        m = _INLINE.match(ln)
+        if not m:
+            continue
+        label, value = m.group("label").strip(" -*"), m.group("value").strip()
+        if _LABEL_SKIP.match(label) or len(label.split()) > 10 or not re.search(r"[A-Za-z]{3}", label):
+            continue
+        amounts = tuple(re.sub(r"\s+", "", a) for a in _AMOUNT.findall(value))
+        if not amounts or _AMOUNT.search(label):
+            continue
+        key = " ".join(sorted(set(qtokens(label))))
+        if key:
+            out.append((key, label, value, amounts))
+    return out
+
+
+def _inline_conflicts(engine) -> list[dict]:
+    """A plain-text fact whose value changed on the same page between snapshots, or that two current pages state
+    differently. The newest snapshot wins; within it, the more authoritative page."""
+    from .retrieval import is_expired_offer
+    latest = engine.kbs[-1]
+    history: dict = {}                  # (page base, key) -> [(kb, label, value, amounts)]
+    for kb in engine.kbs:
+        for pg in kb.pages:
+            if pg.kind == "listing":
+                continue
+            base = pg.url.split("://", 1)[-1].rstrip("/").lower()
+            for key, label, value, amounts in _inline_facts(pg):
+                history.setdefault((base, key), []).append((kb, pg, label, value, amounts))
+    out = []
+    current: dict = {}                  # key -> [(pg, label, value, amounts)] in the latest snapshot
+    for (base, key), seen in sorted(history.items()):
+        now = [x for x in seen if x[0] is latest]
+        if not now:
+            continue
+        _, pg, label, value, amounts = now[-1]
+        current.setdefault(key, []).append((pg, label, value, amounts))
+        older = [x for x in seen if x[0] is not latest and x[4] != amounts]
+        if not older:
+            continue
+        values = uniq([a for x in older for a in x[4]] + list(amounts))
+        out.append({
+            "topic": f"{label} (stated on {pg.path})",
+            "values": values,
+            "sources": [(x[1].url, x[0].id, f"{x[2]}: {x[3]}") for x in older][-4:] + [(pg.url, latest.id, f"{label}: {value}")],
+            "resolution": value,
+            "reason": (f"The same page changed this value between snapshots; the newest snapshot ({latest.date}) "
+                       f"shows {value}."),
+        })
+    for key, stated in sorted(current.items()):
+        if len({x[3] for x in stated}) < 2 or not re.search(r"\b(?:apy|apr|rate|fee|dividend|yield|cost)\b", stated[0][1], re.I):
+            continue
+
+        def rank(x):
+            pg, _, value, _ = x
+            return (1 if is_expired_offer(value, latest.date) else 0, _AUTH_ORDER.get(pg.kind, 5), pg.stale_days, pg.path)
+
+        stated.sort(key=rank)
+        win = stated[0]
+        out.append({
+            "topic": f"{win[1]} (stated differently on {len(stated)} pages)",
+            "values": uniq(a for x in stated for a in x[3]),
+            "sources": [(x[0].url, latest.id, f"{x[1]}: {x[2]}") for x in stated][:6],
+            "resolution": win[2],
+            "reason": (f"{win[0].path} is the most authoritative current page for this fact; the other pages are "
+                       f"promotional, expired or less recently updated."),
+        })
+    return out[:20]
+
+
+_AUTH_ORDER = {"rates": 0, "product": 1, "file": 2, "legal": 3, "promo": 4, "calculator": 5, "news": 6, "blog": 6,
+               "resource": 6, "listing": 9}
+
+
 def find_conflicts(engine) -> list[dict]:
     if not engine.kbs:
         return []
     rates = _rate_conflicts(engine)
     head = [e for prio, e in rates if prio[0] == 0]
     tail = [e for prio, e in rates if prio[0] != 0]
-    return head + _org_conflicts(engine) + _series_conflicts(engine) + tail
+    return head + _org_conflicts(engine) + _series_conflicts(engine) + _inline_conflicts(engine) + tail

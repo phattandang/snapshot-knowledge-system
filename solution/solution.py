@@ -49,8 +49,21 @@ except Exception:  # pragma: no cover - standalone fallback with identical field
 
     Snapshot = object  # type: ignore[assignment,misc]
 
-from knowledge.conflicts import find_conflicts  # noqa: E402
-from knowledge.engine import REFUSAL, Engine  # noqa: E402
+from snapshot_kb.conflicts import find_conflicts  # noqa: E402
+from snapshot_kb.engine import REFUSAL, Engine  # noqa: E402
+
+
+MAX_QUESTION_CHARS = 2000     # longer inputs are cut: no real question needs more, and it bounds regex work
+
+
+def _as_text(question) -> str:
+    if question is None:
+        return ""
+    if isinstance(question, bytes):
+        question = question.decode("utf-8", "replace")
+    elif not isinstance(question, str):
+        question = str(question)
+    return question[:MAX_QUESTION_CHARS]
 
 
 class SnapshotKnowledge:
@@ -66,21 +79,22 @@ class SnapshotKnowledge:
 
     def answer(self, question: str, as_of: Optional[str] = None) -> Answer:
         try:
-            d = self.engine.answer(question or "", as_of)
+            d = self.engine.answer(_as_text(question), as_of)
+            sources = [Source(url=u, snapshot_id=d.snapshot_id, quote=(qt or None)) for u, qt in d.sources if u]
+            return Answer(text=d.text, sources=sources, confident=d.confident, conflict_note=d.note)
         except Exception:  # never let one odd question take the run down; an honest "don't know" beats a crash
             return Answer(text=REFUSAL, sources=[], confident=False)
-        kb = self.engine.kb_for(as_of or self.engine.implied_as_of(question or ""))
-        sid = kb.id if kb is not None else None
-        sources = [Source(url=u, snapshot_id=sid, quote=(qt or None)) for u, qt in d.sources]
-        return Answer(text=d.text, sources=sources, confident=d.confident, conflict_note=d.note)
 
     def conflicts(self) -> list:
         if self._conflicts is None:
             out = []
-            for c in find_conflicts(self.engine):
-                out.append(Conflict(topic=c["topic"], values=c["values"],
-                                    sources=[Source(url=u, snapshot_id=s, quote=qt) for u, s, qt in c["sources"]],
-                                    resolution=c.get("resolution"), reason=c.get("reason")))
+            try:
+                for c in find_conflicts(self.engine):
+                    out.append(Conflict(topic=c["topic"], values=c["values"],
+                                        sources=[Source(url=u, snapshot_id=s, quote=qt) for u, s, qt in c["sources"]],
+                                        resolution=c.get("resolution"), reason=c.get("reason")))
+            except Exception:  # a partial list is better than none
+                pass
             self._conflicts = out
         return self._conflicts
 
